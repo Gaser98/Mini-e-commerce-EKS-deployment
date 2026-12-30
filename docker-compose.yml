@@ -1,11 +1,36 @@
-version: '3.8'
 services:
   db:
-    image: postgres:15
+    image: postgres:16-alpine
     environment:
-      POSTGRES_USER: demo     
-      POSTGRES_PASSWORD: demo   #creds are shown just for demo 
-      POSTGRES_DB: demo
+      POSTGRES_USER: ${POSTGRES_USER:-ecommerce}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-localdev-change-me}
+      POSTGRES_DB: ${POSTGRES_DB:-ecommerce}
     ports:
-      - "8040:5432"
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ecommerce} -d ${POSTGRES_DB:-ecommerce}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
 
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PORT: "8080"
+      DATABASE_URL: postgres://${POSTGRES_USER:-ecommerce}:${POSTGRES_PASSWORD:-localdev-change-me}@db:5432/${POSTGRES_DB:-ecommerce}?sslmode=disable
+      JWT_SECRET: ${JWT_SECRET:-local-dev-jwt-secret-change-in-prod}
+      AUTO_MIGRATE: "true"
+      CORS_ALLOWED_ORIGINS: "http://localhost:8080"
+    ports:
+      - "8080:8080"
+    restart: unless-stopped
+
+volumes:
+  pgdata:

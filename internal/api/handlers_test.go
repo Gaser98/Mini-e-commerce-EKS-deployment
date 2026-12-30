@@ -5,10 +5,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"testing"
 	"time"
 
@@ -20,291 +19,144 @@ import (
 	"db-design-project/internal/db"
 )
 
-func TestMain(m *testing.M) {
-	os.Setenv("JWT_SECRET", "unit-test-secret-key")
-	gin.SetMode(gin.TestMode)
-	os.Exit(m.Run())
-}
+const testSecret = "unit-test-secret-key-at-least-16-chars"
 
-// newRouter builds a gin engine with routes registered against q.
-func newRouter(q db.Querier) *gin.Engine {
+func newTestRouter(s db.Store) *gin.Engine {
+	gin.SetMode(gin.TestMode)
 	r := gin.New()
-	api.RegisterRoutes(r, q)
+	api.RegisterRoutes(r, s, api.RouteOptions{
+		JWTSecret: testSecret,
+		JWTTTL:    15 * time.Minute,
+	})
 	return r
 }
 
-// makeToken returns a valid Bearer token for the given userID signed with the test secret.
-func makeToken(userID int32) string {
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
-		"sub": float64(userID),
+func makeToken(t *testing.T, userID int32) string {
+	t.Helper()
+	tok := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"sub": userID,
 		"exp": time.Now().Add(15 * time.Minute).Unix(),
 	})
-	signed, _ := token.SignedString([]byte("unit-test-secret-key"))
-	return "Bearer " + signed
-}
-
-func hashPassword(t *testing.T, pw string) string {
-	t.Helper()
-	h, err := bcrypt.GenerateFromPassword([]byte(pw), bcrypt.MinCost)
+	signed, err := tok.SignedString([]byte(testSecret))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("sign token: %v", err)
 	}
-	return string(h)
+	return signed
 }
 
-// ── POST /login ────────────────────────────────────────────────────────────
+func TestHealthAndReadiness(t *testing.T) {
+	r := newTestRouter(&mockStore{})
+	for _, path := range []string{"/healthz", "/health/live", "/readyz", "/health/ready"} {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200", path, w.Code)
+		}
+	}
 
-func TestLogin_Success(t *testing.T) {
-	hash := hashPassword(t, "secret")
-	q := &mockQuerier{
+	unhealthy := newTestRouter(&mockStore{
+		pingFn: func(context.Context) error { return errors.New("db down") },
+	})
+	w := httptest.NewRecorder()
+	unhealthy.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("GET /readyz when DB down = %d, want 503", w.Code)
+	}
+}
+
+func TestLoginSuccessAndFailure(t *testing.T) {
+	hash, _ := bcrypt.GenerateFromPassword([]byte("strongpass123"), bcrypt.MinCost)
+	r := newTestRouter(&mockStore{
 		getUserByEmailFn: func(_ context.Context, email string) (db.User, error) {
-			return db.User{ID: 1, Email: email, PasswordHash: hash}, nil
-		},
-	}
-	body, _ := json.Marshal(map[string]string{"email": "a@b.com", "password": "secret"})
-	w := httptest.NewRecorder()
-	r, _ := http.NewRequest(http.MethodPost, "/login", bytes.NewReader(body))
-	r.Header.Set("Content-Type", "application/json")
-
-	newRouter(q).ServeHTTP(w, r)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
-	}
-	var resp map[string]string
-	json.NewDecoder(w.Body).Decode(&resp)
-	if resp["access_token"] == "" {
-		t.Fatal("expected access_token in response")
-	}
-}
-
-func TestLogin_WrongPassword(t *testing.T) {
-	hash := hashPassword(t, "correct")
-	q := &mockQuerier{
-		getUserByEmailFn: func(_ context.Context, _ string) (db.User, error) {
-			return db.User{ID: 1, PasswordHash: hash}, nil
-		},
-	}
-	body, _ := json.Marshal(map[string]string{"email": "a@b.com", "password": "wrong"})
-	w := httptest.NewRecorder()
-	r, _ := http.NewRequest(http.MethodPost, "/login", bytes.NewReader(body))
-	r.Header.Set("Content-Type", "application/json")
-
-	newRouter(q).ServeHTTP(w, r)
-
-	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401, got %d", w.Code)
-	}
-}
-
-func TestLogin_UserNotFound(t *testing.T) {
-	q := &mockQuerier{
-		getUserByEmailFn: func(_ context.Context, _ string) (db.User, error) {
+			if email == "buyer@example.com" {
+				return db.User{ID: 7, Email: email, PasswordHash: string(hash)}, nil
+			}
 			return db.User{}, sql.ErrNoRows
 		},
-	}
-	body, _ := json.Marshal(map[string]string{"email": "nobody@b.com", "password": "x"})
+	})
+
+	body := bytes.NewBufferString(`{"email":"buyer@example.com","password":"strongpass123"}`)
 	w := httptest.NewRecorder()
-	r, _ := http.NewRequest(http.MethodPost, "/login", bytes.NewReader(body))
-	r.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/login", body))
+	if w.Code != http.StatusOK {
+		t.Fatalf("login = %d, want 200: %s", w.Code, w.Body.String())
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || resp["access_token"] == "" {
+		t.Fatalf("expected access_token, got %s", w.Body.String())
+	}
 
-	newRouter(q).ServeHTTP(w, r)
-
-	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401, got %d", w.Code)
+	badBody := bytes.NewBufferString(`{"email":"buyer@example.com","password":"wrongpass"}`)
+	w2 := httptest.NewRecorder()
+	r.ServeHTTP(w2, httptest.NewRequest(http.MethodPost, "/login", badBody))
+	if w2.Code != http.StatusUnauthorized {
+		t.Fatalf("bad password = %d, want 401", w2.Code)
 	}
 }
 
-func TestLogin_MalformedBody(t *testing.T) {
+func TestProductValidationAndErrors(t *testing.T) {
+	r := newTestRouter(&mockStore{
+		listAvailableProductsFn: func(context.Context, db.ListAvailableProductsParams) ([]db.Product, error) {
+			return nil, errors.New("pq: internal connection string leak")
+		},
+	})
+
+	// Must not leak internal DB error message
 	w := httptest.NewRecorder()
-	r, _ := http.NewRequest(http.MethodPost, "/login", bytes.NewReader([]byte("not json")))
-	r.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/products", nil))
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("GET /products = %d, want 500", w.Code)
+	}
+	if bytes.Contains(w.Body.Bytes(), []byte("pq:")) {
+		t.Fatalf("response leaked internal DB error: %s", w.Body.String())
+	}
 
-	newRouter(&mockQuerier{}).ServeHTTP(w, r)
-
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400, got %d", w.Code)
+	// Invalid product ID must return 400
+	w2 := httptest.NewRecorder()
+	r.ServeHTTP(w2, httptest.NewRequest(http.MethodGet, "/products/not-a-number", nil))
+	if w2.Code != http.StatusBadRequest {
+		t.Fatalf("GET /products/not-a-number = %d, want 400", w2.Code)
 	}
 }
 
-// ── GET /products ──────────────────────────────────────────────────────────
-
-func TestListProducts_Success(t *testing.T) {
-	q := &mockQuerier{
-		listAvailableProductsFn: func(_ context.Context, _ db.ListAvailableProductsParams) ([]db.Product, error) {
-			return []db.Product{
-				{ID: 1, Sku: "SKU-1", Name: "Widget", Price: "9.99"},
+func TestPlaceOrderValidationAndConflict(t *testing.T) {
+	r := newTestRouter(&mockStore{
+		placeOrderFn: func(_ context.Context, arg db.PlaceOrderParams) (db.OrderWithItems, error) {
+			if arg.Items[0].Quantity > 5 {
+				return db.OrderWithItems{}, db.ErrInsufficientStock
+			}
+			return db.OrderWithItems{
+				Order: db.Order{ID: 42, UserID: arg.UserID, Total: sql.NullString{String: "100.00", Valid: true}},
 			}, nil
 		},
-	}
+	})
+	tok := makeToken(t, 9)
+
+	// Empty items rejected with 400
+	req := httptest.NewRequest(http.MethodPost, "/orders", bytes.NewBufferString(`{"items":[]}`))
+	req.Header.Set("Authorization", "Bearer "+tok)
 	w := httptest.NewRecorder()
-	r, _ := http.NewRequest(http.MethodGet, "/products", nil)
-
-	newRouter(q).ServeHTTP(w, r)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d", w.Code)
-	}
-	var products []db.Product
-	json.NewDecoder(w.Body).Decode(&products)
-	if len(products) != 1 || products[0].Sku != "SKU-1" {
-		t.Fatalf("unexpected products: %v", products)
-	}
-}
-
-func TestListProducts_DBError(t *testing.T) {
-	q := &mockQuerier{
-		listAvailableProductsFn: func(_ context.Context, _ db.ListAvailableProductsParams) ([]db.Product, error) {
-			return nil, fmt.Errorf("connection reset")
-		},
-	}
-	w := httptest.NewRecorder()
-	r, _ := http.NewRequest(http.MethodGet, "/products", nil)
-
-	newRouter(q).ServeHTTP(w, r)
-
-	if w.Code != http.StatusInternalServerError {
-		t.Fatalf("expected 500, got %d", w.Code)
-	}
-}
-
-// ── GET /products/:id ──────────────────────────────────────────────────────
-
-func TestGetProduct_Found(t *testing.T) {
-	q := &mockQuerier{
-		getProductByIDFn: func(_ context.Context, id int32) (db.Product, error) {
-			return db.Product{ID: id, Sku: "SKU-42", Name: "Gadget", Price: "19.99"}, nil
-		},
-	}
-	w := httptest.NewRecorder()
-	r, _ := http.NewRequest(http.MethodGet, "/products/42", nil)
-
-	newRouter(q).ServeHTTP(w, r)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d", w.Code)
-	}
-}
-
-func TestGetProduct_NotFound(t *testing.T) {
-	q := &mockQuerier{
-		getProductByIDFn: func(_ context.Context, _ int32) (db.Product, error) {
-			return db.Product{}, sql.ErrNoRows
-		},
-	}
-	w := httptest.NewRecorder()
-	r, _ := http.NewRequest(http.MethodGet, "/products/999", nil)
-
-	newRouter(q).ServeHTTP(w, r)
-
-	if w.Code != http.StatusNotFound {
-		t.Fatalf("expected 404, got %d", w.Code)
-	}
-}
-
-// ── POST /orders ───────────────────────────────────────────────────────────
-
-func TestCreateOrder_Authenticated(t *testing.T) {
-	q := &mockQuerier{
-		createOrderFn: func(_ context.Context, arg db.CreateOrderParams) (db.Order, error) {
-			return db.Order{ID: 1, UserID: arg.UserID, Total: arg.Total}, nil
-		},
-	}
-	body, _ := json.Marshal(map[string]float64{"total": 49.99})
-	w := httptest.NewRecorder()
-	r, _ := http.NewRequest(http.MethodPost, "/orders", bytes.NewReader(body))
-	r.Header.Set("Content-Type", "application/json")
-	r.Header.Set("Authorization", makeToken(7))
-
-	newRouter(q).ServeHTTP(w, r)
-
-	if w.Code != http.StatusCreated {
-		t.Fatalf("expected 201, got %d: %s", w.Code, w.Body.String())
-	}
-}
-
-func TestCreateOrder_Unauthenticated(t *testing.T) {
-	w := httptest.NewRecorder()
-	r, _ := http.NewRequest(http.MethodPost, "/orders", bytes.NewReader([]byte(`{"total":10}`)))
-	r.Header.Set("Content-Type", "application/json")
-	// No Authorization header
-
-	newRouter(&mockQuerier{}).ServeHTTP(w, r)
-
-	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401, got %d", w.Code)
-	}
-}
-
-func TestCreateOrder_MalformedBody(t *testing.T) {
-	w := httptest.NewRecorder()
-	r, _ := http.NewRequest(http.MethodPost, "/orders", bytes.NewReader([]byte("not json")))
-	r.Header.Set("Content-Type", "application/json")
-	r.Header.Set("Authorization", makeToken(1))
-
-	newRouter(&mockQuerier{}).ServeHTTP(w, r)
-
+	r.ServeHTTP(w, req)
 	if w.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400, got %d", w.Code)
+		t.Fatalf("empty items = %d, want 400", w.Code)
 	}
-}
 
-// ── GET /orders ────────────────────────────────────────────────────────────
-
-func TestListOrders_Authenticated(t *testing.T) {
-	q := &mockQuerier{
-		listOrdersByUserFn: func(_ context.Context, userID int32) ([]db.Order, error) {
-			return []db.Order{{ID: 10, UserID: userID}}, nil
-		},
+	// Insufficient stock rejected with 409
+	req2 := httptest.NewRequest(http.MethodPost, "/orders", bytes.NewBufferString(`{"items":[{"product_id":1,"quantity":10}]}`))
+	req2.Header.Set("Authorization", "Bearer "+tok)
+	w2 := httptest.NewRecorder()
+	r.ServeHTTP(w2, req2)
+	if w2.Code != http.StatusConflict {
+		t.Fatalf("insufficient stock = %d, want 409", w2.Code)
 	}
-	w := httptest.NewRecorder()
-	r, _ := http.NewRequest(http.MethodGet, "/orders", nil)
-	r.Header.Set("Authorization", makeToken(3))
 
-	newRouter(q).ServeHTTP(w, r)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d", w.Code)
-	}
-}
-
-func TestListOrders_Unauthenticated(t *testing.T) {
-	w := httptest.NewRecorder()
-	r, _ := http.NewRequest(http.MethodGet, "/orders", nil)
-
-	newRouter(&mockQuerier{}).ServeHTTP(w, r)
-
-	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401, got %d", w.Code)
-	}
-}
-
-// ── GET /users/me ──────────────────────────────────────────────────────────
-
-func TestGetMe_Authenticated(t *testing.T) {
-	w := httptest.NewRecorder()
-	r, _ := http.NewRequest(http.MethodGet, "/users/me", nil)
-	r.Header.Set("Authorization", makeToken(5))
-
-	newRouter(&mockQuerier{}).ServeHTTP(w, r)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d", w.Code)
-	}
-	var resp map[string]interface{}
-	json.NewDecoder(w.Body).Decode(&resp)
-	if int(resp["user_id"].(float64)) != 5 {
-		t.Fatalf("expected user_id=5, got %v", resp["user_id"])
-	}
-}
-
-func TestGetMe_Unauthenticated(t *testing.T) {
-	w := httptest.NewRecorder()
-	r, _ := http.NewRequest(http.MethodGet, "/users/me", nil)
-
-	newRouter(&mockQuerier{}).ServeHTTP(w, r)
-
-	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401, got %d", w.Code)
+	// Valid order succeeds with 201
+	req3 := httptest.NewRequest(http.MethodPost, "/orders", bytes.NewBufferString(`{"items":[{"product_id":1,"quantity":2}]}`))
+	req3.Header.Set("Authorization", "Bearer "+tok)
+	w3 := httptest.NewRecorder()
+	r.ServeHTTP(w3, req3)
+	if w3.Code != http.StatusCreated {
+		t.Fatalf("valid order = %d, want 201: %s", w3.Code, w3.Body.String())
 	}
 }

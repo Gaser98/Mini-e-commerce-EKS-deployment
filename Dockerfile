@@ -1,39 +1,30 @@
 # ----------------------------
-# Build stage
+# Build stage (pinned Go 1.24.11 on Alpine 3.21)
 # ----------------------------
-FROM golang:1.24-alpine AS builder
+FROM golang:1.24.11-alpine3.21 AS builder
 
-WORKDIR /app
+WORKDIR /src
 
-# Install git (needed for go mod)
-RUN apk add --no-cache git
-
-# Copy dependency files first (better caching)
 COPY go.mod go.sum ./
 RUN go mod download
 
-# Copy source code
-COPY . .
+COPY cmd/ ./cmd/
+COPY internal/ ./internal/
+COPY migrations/ ./migrations/
 
-# Build the API binary
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-    go build -o api ./cmd/api
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64     go build -trimpath -ldflags="-s -w" -o /out/api ./cmd/api
 
 # ----------------------------
-# Runtime stage
+# Runtime stage (distroless nonroot: UID 65532, ca-certificates included, no shell)
 # ----------------------------
-FROM alpine:3.19
+FROM gcr.io/distroless/static-debian12:nonroot
 
 WORKDIR /app
 
-# Copy binary from builder
-COPY --from=builder /app/api .
+COPY --from=builder /out/api /app/api
+COPY --chown=65532:65532 frontend/ /app/frontend/
 
-# Copy frontend files
-COPY frontend/ ./frontend/
-
-# Expose API port
 EXPOSE 8080
+USER 65532:65532
 
-# Run API
-CMD ["./api"]
+ENTRYPOINT ["/app/api"]

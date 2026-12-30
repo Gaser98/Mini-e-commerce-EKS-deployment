@@ -1,17 +1,15 @@
 resource "aws_ecr_repository" "api" {
-  name                 = "ecommerce-api"
-  image_tag_mutability = "IMMUTABLE" # SHA tags cannot be overwritten — critical for traceability
+  name                 = var.ecr_repo_name
+  image_tag_mutability = "IMMUTABLE"
+  force_delete         = var.ecr_force_delete
 
   image_scanning_configuration {
     scan_on_push = true
   }
 
   encryption_configuration {
-    encryption_type = "KMS"
-    kms_key         = "alias/aws/ecr"
+    encryption_type = "AES256"
   }
-
-  tags = local.common_tags
 }
 
 resource "aws_ecr_lifecycle_policy" "api" {
@@ -21,10 +19,10 @@ resource "aws_ecr_lifecycle_policy" "api" {
     rules = [
       {
         rulePriority = 1
-        description  = "Keep last 20 SHA-tagged images"
+        description  = "Keep last 20 tagged images"
         selection = {
           tagStatus     = "tagged"
-          tagPrefixList = ["sha-"]
+          tagPrefixList = ["sha-", "v"]
           countType     = "imageCountMoreThan"
           countNumber   = 20
         }
@@ -32,7 +30,7 @@ resource "aws_ecr_lifecycle_policy" "api" {
       },
       {
         rulePriority = 2
-        description  = "Delete untagged images after 1 day"
+        description  = "Expire untagged images after 1 day"
         selection = {
           tagStatus   = "untagged"
           countType   = "sinceImagePushed"
@@ -46,5 +44,6 @@ resource "aws_ecr_lifecycle_policy" "api" {
 }
 
 output "ecr_repository_url" {
-  value = aws_ecr_repository.api.repository_url
+  description = "ECR repository URL for the API image"
+  value       = aws_ecr_repository.api.repository_url
 }

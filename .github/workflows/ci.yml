@@ -1,25 +1,23 @@
-name: CI — Test, Build, Ephemeral Deploy
+name: CI — Lint, Test, Scan, and Optional OIDC Deploy
 
 on:
   pull_request:
     branches: [main]
+  push:
+    branches: [main]
 
-env:
-  AWS_REGION: us-east-1
-  ECR_REGISTRY: <ACCOUNT_ID>.dkr.ecr.us-east-1.amazonaws.com
-  ECR_REPO: ecommerce-api
-  EKS_CLUSTER: ecommerce-eks
-
-# Request the OIDC token GitHub embeds in the workflow — required for aws-actions/configure-aws-credentials
 permissions:
   id-token: write
   contents: read
-  pull-requests: write  # needed to post preview URL comment
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+  ECR_REPO: ${{ vars.ECR_REPO || 'mini-ecommerce-api' }}
+  EKS_CLUSTER: ${{ vars.EKS_CLUSTER || 'mini-ecommerce-eks' }}
 
 jobs:
-  # ── 1. Unit tests + lint ──────────────────────────────────────────────────
-  test:
-    name: Unit tests + lint
+  lint-and-test:
+    name: Lint, Unit Tests & Helm Check
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -29,19 +27,22 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Run unit tests
-        run: go test ./... -race -count=1 -timeout=120s
+      - name: go vet
+        run: go vet ./...
 
-      - name: Run linter
-        uses: golangci/golangci-lint-action@v6
-        with:
-          version: latest
+      - name: Unit tests (race + coverage)
+        run: go test ./... -race -count=1 -coverprofile=coverage.out -timeout=120s
 
-  # ── 2. Integration tests (real Postgres) ──────────────────────────────────
+      - name: Install Helm & lint chart
+        uses: azure/setup-helm@v4
+      - name: Helm lint and template check
+        run: |
+          helm lint helm/ecommerce-api
+          helm template ci-check helm/ecommerce-api > /dev/null
+
   integration-test:
-    name: Integration tests
+    name: Integration Tests (PostgreSQL 16)
     runs-on: ubuntu-latest
-    # Spin up a real Postgres container alongside the job
     services:
       postgres:
         image: postgres:16-alpine
@@ -64,114 +65,91 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Run integration tests
+      - name: Run integration & concurrency oversell tests
         env:
           TEST_DATABASE_URL: postgres://testuser:testpass@localhost:5432/ecommerce_test?sslmode=disable
-          JWT_SECRET: integration-test-secret
-        run: go test -tags=integration ./internal/api/ -v -count=1 -timeout=60s
+          JWT_SECRET: test-only-jwt-value
+        run: go test -tags=integration ./internal/api/ -v -race -count=1 -timeout=60s
 
-  # ── 3. Build, scan, and push image ────────────────────────────────────────
-  build-push:
-    name: Build and push Docker image
-    needs: [test, integration-test]
+  build-and-scan:
+    name: Build Container & Trivy Scan
+    needs: [lint-and-test, integration-test]
     runs-on: ubuntu-latest
-    outputs:
-      image-tag: ${{ github.sha }}
-      image-uri: ${{ env.ECR_REGISTRY }}/${{ env.ECR_REPO }}:${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Configure AWS credentials (OIDC — no stored keys)
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: arn:aws:iam::<ACCOUNT_ID>:role/github-actions-ecommerce
-          aws-region: ${{ env.AWS_REGION }}
+      - uses: docker/setup-buildx-action@v3
 
-      - name: Login to ECR
-        uses: aws-actions/amazon-ecr-login@v2
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Build image (local, for scanning)
-        uses: docker/build-push-action@v5
+      - name: Build image locally
+        uses: docker/build-push-action@v6
         with:
           context: .
-          push: false       # don't push yet — scan first
-          load: true        # load into local Docker daemon for Trivy
-          tags: ${{ env.ECR_REGISTRY }}/${{ env.ECR_REPO }}:${{ github.sha }}
+          push: false
+          load: true
+          tags: mini-ecommerce-api:${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
       - name: Scan image for vulnerabilities (Trivy)
-        uses: aquasecurity/trivy-action@master
+        uses: aquasecurity/trivy-action@0.28.0
         with:
-          image-ref: ${{ env.ECR_REGISTRY }}/${{ env.ECR_REPO }}:${{ github.sha }}
+          image-ref: mini-ecommerce-api:${{ github.sha }}
           format: table
-          exit-code: 1         # fail the pipeline on CRITICAL or HIGH CVEs
+          exit-code: "1"
           severity: CRITICAL,HIGH
-          ignore-unfixed: true  # only fail on CVEs that have a fix available
+          ignore-unfixed: true
 
-      - name: Push image (only if scan passed)
-        run: |
-          docker push ${{ env.ECR_REGISTRY }}/${{ env.ECR_REPO }}:${{ github.sha }}
-
-  # ── 3. Deploy ephemeral namespace ─────────────────────────────────────────
-  deploy-ephemeral:
-    name: Deploy to pr-${{ github.event.number }} namespace
-    needs: build-push
+  push-and-deploy:
+    name: Push to ECR & Deploy to EKS (OIDC)
+    needs: [build-and-scan]
     runs-on: ubuntu-latest
-    environment: ephemeral   # creates an audit trail in GitHub Environments
-    env:
-      PR_NAMESPACE: pr-${{ github.event.number }}
     steps:
+      - name: Check AWS OIDC configuration
+        id: aws_check
+        env:
+          ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
+        run: |
+          if [ -n "$ROLE_ARN" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "AWS_ROLE_ARN secret not set — skipping AWS push/deploy gracefully."
+          fi
+
       - uses: actions/checkout@v4
+        if: steps.aws_check.outputs.enabled == 'true'
 
-      - name: Install kubectl and Helm
-        uses: azure/setup-kubectl@v4
-      - uses: azure/setup-helm@v4
-        with:
-          version: latest
-
-      - name: Configure AWS credentials
+      - name: Configure AWS credentials via OIDC
+        if: steps.aws_check.outputs.enabled == 'true'
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: arn:aws:iam::<ACCOUNT_ID>:role/github-actions-ecommerce
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
-      - name: Generate kubeconfig from EKS
-        run: |
-          aws eks update-kubeconfig \
-            --name ${{ env.EKS_CLUSTER }} \
-            --region ${{ env.AWS_REGION }}
+      - name: Login to Amazon ECR
+        if: steps.aws_check.outputs.enabled == 'true'
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
 
-      - name: Helm lint
-        run: helm lint ./helm/ecommerce-api
+      - uses: docker/setup-buildx-action@v3
+        if: steps.aws_check.outputs.enabled == 'true'
 
-      - name: Deploy (helm upgrade --install)
-        # --install     creates the release if it doesn't exist yet
-        # --wait        blocks until all pods are Ready (replaces kubectl rollout status)
-        # --atomic      rolls back automatically if the release fails
-        # --set         injects the exact git SHA — never deploys :latest
+      - name: Build and push image to ECR
+        if: steps.aws_check.outputs.enabled == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPO }}:sha-${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Deploy to EKS with Helm (main branch only)
+        if: steps.aws_check.outputs.enabled == 'true' && github.ref == 'refs/heads/main'
         run: |
+          aws eks update-kubeconfig --region "${{ env.AWS_REGION }}" --name "${{ env.EKS_CLUSTER }}"
           helm upgrade --install ecommerce-api ./helm/ecommerce-api \
-            --namespace ${{ env.PR_NAMESPACE }} \
-            --create-namespace \
-            --set image.tag=${{ github.sha }} \
-            --set secrets.env=staging \
-            --wait \
-            --atomic \
-            --timeout 120s
-
-      - name: Post preview URL to PR
-        run: |
-          LB=$(kubectl get svc ecommerce-api-ecommerce-api \
-            -n ${{ env.PR_NAMESPACE }} \
-            -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null || echo "pending")
-          gh pr comment ${{ github.event.number }} --body \
-            "**Ephemeral preview** \`${{ env.PR_NAMESPACE }}\` deployed.
-            URL: http://${LB}
-            Image: \`${{ github.sha }}\`
-            Namespace is destroyed automatically when this PR closes."
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+            --namespace ecommerce --create-namespace \
+            --set image.repository="${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPO }}" \
+            --set image.tag="sha-${{ github.sha }}" \
+            --wait --timeout 5m

@@ -22,3 +22,15 @@ k6/
 *.repo-update
 frontfail.jpeg
 frontfail.jpeg:Zone.Identifier
+
+# Terraform local state & plugins
+**/.terraform/
+*.tfstate
+*.tfstate.*
+Infra/backend.hcl
+.terraform.lock.hcl
+
+# Build & test artifacts
+coverage.out
+bin/
+api
