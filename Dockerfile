@@ -1,7 +1,7 @@
 # ----------------------------
-# Build stage (pinned Go 1.24.11 on Alpine 3.21)
+# Build stage (pinned Go 1.27.5 on Alpine 3.24; patched standard library)
 # ----------------------------
-FROM golang:1.24.11-alpine3.21 AS builder
+FROM golang:1.27.5-alpine3.24 AS builder
 
 WORKDIR /src
 
