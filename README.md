@@ -195,6 +195,20 @@ Always run the teardown steps above when finished so no idle EKS, NAT, ELB, or R
 
 ---
 
+## CI/CD (verified on GitHub)
+
+PR #1 (`enhance/production-readiness`) checks, run on GitHub-hosted runners on 2026-12-31 (Cairo time, UTC+2):
+
+| Run | Conclusion | Duration | What it proved |
+|---|---|---|---|
+| [CI at `497d9a3` (rerun)](https://github.com/Gaser98/Mini-e-commerce-EKS-deployment/actions/runs/52860383354) | failure | 1m 47s | Lint, unit and integration jobs passed; the image scan failed because `aquasecurity/trivy-action@0.28.0` does not resolve (the tag is `v0.28.0`). |
+| [CI at `f378ea5`](https://github.com/Gaser98/Mini-e-commerce-EKS-deployment/actions/runs/52871762599) | failure | 1m 19s | `v0.28.0` itself depends on `aquasecurity/setup-trivy@v0.2.1`, whose tag no longer exists. Bumped to `trivy-action@v0.36.0`. |
+| [CI at `c336eb1`](https://github.com/Gaser98/Mini-e-commerce-EKS-deployment/actions/runs/52872404940) | failure | 3m 20s | Trivy ran and found 50 fixable HIGH/CRITICAL findings in the Go binary (Go 1.24.11 stdlib, quic-go, x/crypto, x/net, x/text). Fixed by building with Go 1.27.5 and upgrading those modules. |
+| [CI at `607e9b2`](https://github.com/Gaser98/Mini-e-commerce-EKS-deployment/actions/runs/52873340497) | **success** | 4m 24s | go vet, unit tests with race detector, Helm lint, PostgreSQL 16 integration tests, image build, and Trivy: clean, no HIGH/CRITICAL findings. The ECR/EKS deploy job skipped because `secrets.AWS_ROLE_ARN` is not set. |
+| [Terraform fmt & validate at `607e9b2`](https://github.com/Gaser98/Mini-e-commerce-EKS-deployment/actions/runs/52873340465) | success | 25s | `terraform fmt -check` and `validate` pass. |
+
+The PR is left open for the owner to merge.
+
 ## Limitations & Next Steps
 
 - **TLS & ALB Ingress:** The live verification used a Kubernetes `Service` of type `LoadBalancer` (HTTP) to avoid installing the AWS Load Balancer Controller + ACM DNS validation for a short-lived test. The Helm chart includes an `ingress.yaml` template configured for AWS ALB Ingress when `ingress.enabled=true`.
