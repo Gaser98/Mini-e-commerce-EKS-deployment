@@ -10,7 +10,7 @@ spec:
   project: default
 
   source:
-    repoURL: https://github.com/Gaser98/db-design-project.git
+    repoURL: https://github.com/Gaser98/Mini-e-commerce-EKS-deployment.git
     targetRevision: main
     path: helm/ecommerce-api
     helm:

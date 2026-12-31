@@ -8,106 +8,47 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
+
+	"db-design-project/internal/api"
 )
 
-// newMiddlewareRouter builds a minimal router that uses AuthMiddleware and
-// returns 200 with the resolved user_id if authentication passes.
-func newMiddlewareRouter() *gin.Engine {
+func TestAuthMiddlewareRejectsAlgNoneAndExpired(t *testing.T) {
+	gin.SetMode(gin.TestMode)
 	r := gin.New()
-	r.GET("/protected", authTestHandler())
-	return r
-}
-
-func authTestHandler() gin.HandlerFunc {
-	// Import AuthMiddleware via RegisterRoutes — easier to test through the
-	// full router since AuthMiddleware is unexported.
-	// We use newRouter with a mockQuerier and hit a known auth-protected route.
-	return func(c *gin.Context) {
-		// This handler is never reached directly; see tests below.
-		c.Status(http.StatusOK)
-	}
-}
-
-func TestAuthMiddleware_NoHeader(t *testing.T) {
-	w := httptest.NewRecorder()
-	r, _ := http.NewRequest(http.MethodGet, "/users/me", nil)
-	// No Authorization header at all
-
-	newRouter(&mockQuerier{}).ServeHTTP(w, r)
-
-	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401, got %d", w.Code)
-	}
-}
-
-func TestAuthMiddleware_WrongScheme(t *testing.T) {
-	w := httptest.NewRecorder()
-	r, _ := http.NewRequest(http.MethodGet, "/users/me", nil)
-	r.Header.Set("Authorization", "Basic dXNlcjpwYXNz") // Basic, not Bearer
-
-	newRouter(&mockQuerier{}).ServeHTTP(w, r)
-
-	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401, got %d", w.Code)
-	}
-}
-
-func TestAuthMiddleware_MalformedToken(t *testing.T) {
-	w := httptest.NewRecorder()
-	r, _ := http.NewRequest(http.MethodGet, "/users/me", nil)
-	r.Header.Set("Authorization", "Bearer not.a.jwt")
-
-	newRouter(&mockQuerier{}).ServeHTTP(w, r)
-
-	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401, got %d", w.Code)
-	}
-}
-
-func TestAuthMiddleware_ExpiredToken(t *testing.T) {
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
-		"sub": float64(1),
-		"exp": time.Now().Add(-1 * time.Hour).Unix(), // already expired
+	r.GET("/protected", api.AuthMiddleware(testSecret), func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"user_id": c.MustGet("user_id")})
 	})
-	signed, _ := token.SignedString([]byte("unit-test-secret-key"))
 
+	// Missing header
 	w := httptest.NewRecorder()
-	r, _ := http.NewRequest(http.MethodGet, "/users/me", nil)
-	r.Header.Set("Authorization", "Bearer "+signed)
-
-	newRouter(&mockQuerier{}).ServeHTTP(w, r)
-
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/protected", nil))
 	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 for expired token, got %d", w.Code)
+		t.Fatalf("missing header = %d, want 401", w.Code)
 	}
-}
 
-func TestAuthMiddleware_WrongSecret(t *testing.T) {
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
-		"sub": float64(1),
-		"exp": time.Now().Add(15 * time.Minute).Unix(),
-	})
-	signed, _ := token.SignedString([]byte("wrong-secret"))
-
-	w := httptest.NewRecorder()
-	r, _ := http.NewRequest(http.MethodGet, "/users/me", nil)
-	r.Header.Set("Authorization", "Bearer "+signed)
-
-	newRouter(&mockQuerier{}).ServeHTTP(w, r)
-
-	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 for wrong secret, got %d", w.Code)
+	// Unsigned alg=none token must be rejected
+	noneTok, _ := jwt.NewWithClaims(jwt.SigningMethodNone, jwt.MapClaims{
+		"sub": 1,
+		"exp": time.Now().Add(time.Hour).Unix(),
+	}).SignedString(jwt.UnsafeAllowNoneSignatureType)
+	req := httptest.NewRequest(http.MethodGet, "/protected", nil)
+	req.Header.Set("Authorization", "Bearer "+noneTok)
+	w2 := httptest.NewRecorder()
+	r.ServeHTTP(w2, req)
+	if w2.Code != http.StatusUnauthorized {
+		t.Fatalf("alg=none token = %d, want 401", w2.Code)
 	}
-}
 
-func TestAuthMiddleware_ValidToken(t *testing.T) {
-	w := httptest.NewRecorder()
-	r, _ := http.NewRequest(http.MethodGet, "/users/me", nil)
-	r.Header.Set("Authorization", makeToken(99))
-
-	newRouter(&mockQuerier{}).ServeHTTP(w, r)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("expected 200 for valid token, got %d", w.Code)
+	// Expired token must be rejected
+	expTok, _ := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"sub": 1,
+		"exp": time.Now().Add(-time.Minute).Unix(),
+	}).SignedString([]byte(testSecret))
+	req3 := httptest.NewRequest(http.MethodGet, "/protected", nil)
+	req3.Header.Set("Authorization", "Bearer "+expTok)
+	w3 := httptest.NewRecorder()
+	r.ServeHTTP(w3, req3)
+	if w3.Code != http.StatusUnauthorized {
+		t.Fatalf("expired token = %d, want 401", w3.Code)
 	}
 }

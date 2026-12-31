@@ -1,21 +1,36 @@
-# Default values — used for ephemeral PR environments.
-# Override per environment with values-staging.yaml or values-production.yaml.
+# Default values — override per environment with values-staging.yaml or values-production.yaml.
 
 image:
-  repository: <ACCOUNT_ID>.dkr.ecr.us-east-1.amazonaws.com/ecommerce-api
-  tag: latest        # always overridden by CI: --set image.tag=<git-sha>
+  repository: REPLACE_WITH_ECR_REGISTRY/mini-ecommerce-api
+  tag: latest
   pullPolicy: IfNotPresent
 
-replicaCount: 1
+replicaCount: 2
 
 serviceAccount:
-  annotations:
-    eks.amazonaws.com/role-arn: arn:aws:iam::<ACCOUNT_ID>:role/api-irsa-role
+  create: true
+  annotations: {}
+    # Set via --set or env values when IRSA is configured:
+    # eks.amazonaws.com/role-arn: arn:aws:iam::<AWS_ACCOUNT_ID>:role/mini-ecommerce-api-irsa
 
 service:
   type: LoadBalancer
   port: 80
   targetPort: 8080
+  annotations: {}
+
+ingress:
+  enabled: false
+  className: alb
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/healthcheck-path: /readyz
+  hosts:
+    - host: ""
+      paths:
+        - path: /
+          pathType: Prefix
 
 resources:
   requests:
@@ -25,19 +40,57 @@ resources:
     cpu: "500m"
     memory: "256Mi"
 
-# Which Secrets Manager path to read secrets from.
-# Resolves to: ecommerce/<secrets.env>/rds and ecommerce/<secrets.env>/jwt
-secrets:
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 6
+  targetCPUUtilizationPercentage: 70
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+config:
+  port: "8080"
+  autoMigrate: "true"
+  corsAllowedOrigins: "*"
+  dbMaxOpenConns: "25"
+  dbMaxIdleConns: "10"
+
+# Secrets management:
+# - externalSecrets.enabled: true uses External Secrets Operator + IRSA + AWS Secrets Manager
+# - externalSecrets.enabled: false uses an existing Kubernetes Secret named existingSecretName
+externalSecrets:
+  enabled: false
+  region: us-east-1
   env: staging
+  secretPrefix: mini-ecommerce
+
+existingSecretName: api-secrets
 
 probes:
   readiness:
-    path: /health/ready
+    path: /readyz
     initialDelaySeconds: 5
     periodSeconds: 10
     failureThreshold: 3
   liveness:
-    path: /health/live
+    path: /healthz
     initialDelaySeconds: 10
     periodSeconds: 15
-    failureThreshold: 5
+    failureThreshold: 3

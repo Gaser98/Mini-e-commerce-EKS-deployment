@@ -1,7 +1,11 @@
-image:
-  tag: latest  # updated by CI on every merge to main
+replicaCount: 2
 
-replicaCount: 1
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 4
+  targetCPUUtilizationPercentage: 70
 
-secrets:
+externalSecrets:
+  enabled: true
   env: staging

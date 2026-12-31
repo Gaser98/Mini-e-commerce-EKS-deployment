@@ -88,11 +88,12 @@ async function loadProducts() {
 }
 
 /* --- orders --- */
-async function order(btn, name, total) {
+async function order(btn, productId, name, total) {
   btn.disabled = true; btn.textContent = "Processing...";
-  const res = await fetch(API + "/orders", { method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + token }, body: JSON.stringify({ total: parseFloat(total) }) });
+  const res = await fetch(API + "/orders", { method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + token }, body: JSON.stringify({ items: [{ product_id: productId, quantity: 1 }] }) });
   if (res.status === 401) { showToast("Session expired."); logout(); return; }
-  if (!res.ok) { btn.disabled = false; btn.textContent = "Add to Cart"; showToast("Failed."); return; }
+  if (res.status === 409) { btn.disabled = false; btn.textContent = "Out of Stock"; showToast("Insufficient stock."); return; }
+  if (!res.ok) { btn.disabled = false; btn.textContent = "Add to Cart"; showToast("Order failed."); return; }
   cartN++; document.getElementById("cart-n").textContent = cartN;
   btn.textContent = "Added!"; btn.classList.add("done");
   showToast("Ordered " + name + " — $" + parseFloat(total).toFixed(2));

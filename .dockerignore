@@ -1,0 +1,12 @@
+.git
+.github
+Infra
+argocd
+docs
+helm
+k8s
+observability
+*.md
+*.png
+*.jpeg
+.env*

@@ -1,7 +1,22 @@
-image:
-  tag: latest  # promoted manually via ArgoCD UI sync after staging passes
-
 replicaCount: 3
 
-secrets:
+autoscaling:
+  enabled: true
+  minReplicas: 3
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 65
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 2
+
+service:
+  type: ClusterIP
+
+ingress:
+  enabled: true
+  className: alb
+
+externalSecrets:
+  enabled: true
   env: production

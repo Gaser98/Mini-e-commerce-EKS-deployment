@@ -1,11 +1,9 @@
 locals {
-  env           = terraform.workspace
-  is_production = local.env == "production"
-  is_staging    = local.env == "staging"
-  is_ephemeral  = startswith(local.env, "pr-")
+  env = var.environment
 
   common_tags = {
-    Project     = "ecommerce"
+    Owner       = var.owner_tag
+    Project     = var.project_tag
     Environment = local.env
     ManagedBy   = "terraform"
   }

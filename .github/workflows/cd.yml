@@ -1,75 +1,65 @@
-name: CD — Build, push, and update image tag
+name: CD — Manual Release Promotion
 
 on:
-  push:
-    branches: [main]
-
-env:
-  AWS_REGION: us-east-1
-  ECR_REGISTRY: <ACCOUNT_ID>.dkr.ecr.us-east-1.amazonaws.com
-  ECR_REPO: ecommerce-api
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment (staging or production)"
+        required: true
+        default: staging
+        type: choice
+        options:
+          - staging
+          - production
+      image_tag:
+        description: "Immutable ECR image tag (e.g., sha-<commit>)"
+        required: true
+        type: string
 
 permissions:
   id-token: write
-  contents: write  # needed to commit the updated image tag back to the repo
+  contents: read
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+  ECR_REPO: ${{ vars.ECR_REPO || 'mini-ecommerce-api' }}
+  EKS_CLUSTER: ${{ vars.EKS_CLUSTER || 'mini-ecommerce-eks' }}
 
 jobs:
-  # ── 1. Build and push ────────────────────────────────────────────────────────
-  build-push:
-    name: Build and push
+  promote:
+    name: Promote Release to EKS
     runs-on: ubuntu-latest
-    outputs:
-      image-uri: ${{ env.ECR_REGISTRY }}/${{ env.ECR_REPO }}:${{ github.sha }}
     steps:
+      - name: Check AWS OIDC secret
+        id: aws_check
+        env:
+          ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
+        run: |
+          if [ -z "$ROLE_ARN" ]; then
+            echo "AWS_ROLE_ARN secret is required for CD promotion."
+            exit 1
+          fi
+
       - uses: actions/checkout@v4
 
-      - name: Configure AWS credentials
+      - name: Configure AWS credentials via OIDC
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: arn:aws:iam::<ACCOUNT_ID>:role/github-actions-ecommerce
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
-      - name: Login to ECR
+      - name: Login to Amazon ECR
+        id: login-ecr
         uses: aws-actions/amazon-ecr-login@v2
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: azure/setup-helm@v4
 
-      - name: Build and push
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          push: true
-          tags: ${{ env.ECR_REGISTRY }}/${{ env.ECR_REPO }}:${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-  # ── 2. Update staging values file (ArgoCD auto-syncs from this) ──────────────
-  update-staging-tag:
-    name: Update staging image tag
-    needs: build-push
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          # Use a token with contents:write — GITHUB_TOKEN works if Actions has write access
-          token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Patch values-staging.yaml with new image tag
+      - name: Upgrade Helm release
         run: |
-          sed -i "s|^  tag:.*|  tag: ${{ github.sha }}|" helm/ecommerce-api/values-staging.yaml
-
-      - name: Commit and push
-        run: |
-          git config user.name  "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add helm/ecommerce-api/values-staging.yaml
-          git diff --cached --quiet && echo "No tag change, skipping commit" && exit 0
-          git commit -m "chore: update staging image tag to ${{ github.sha }}"
-          git push
-
-  # ── Note on production ───────────────────────────────────────────────────────
-  # Production is promoted manually:
-  #   1. Verify staging looks healthy in ArgoCD UI or via kubectl.
-  #   2. Update helm/ecommerce-api/values-production.yaml image.tag to the desired SHA.
-  #   3. Push the change — ArgoCD (production app, manual sync) shows an OutOfSync diff.
-  #   4. Click Sync in ArgoCD UI to deploy. ArgoCD rolls back automatically on failure.
+          aws eks update-kubeconfig --region "${{ env.AWS_REGION }}" --name "${{ env.EKS_CLUSTER }}"
+          helm upgrade --install ecommerce-api ./helm/ecommerce-api \
+            -f "helm/ecommerce-api/values-${{ inputs.environment }}.yaml" \
+            --namespace ecommerce --create-namespace \
+            --set image.repository="${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPO }}" \
+            --set image.tag="${{ inputs.image_tag }}" \
+            --wait --timeout 5m
